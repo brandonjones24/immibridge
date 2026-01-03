@@ -157,6 +157,7 @@ final class BackupScheduler: ObservableObject {
     private let defaults = UserDefaults.standard
     private weak var viewModel: PhotoBackupViewModel?
     private var isLoadingSettings = false
+    private var isRescheduling = false
 
     // MARK: - Initialization
 
@@ -280,6 +281,12 @@ final class BackupScheduler: ObservableObject {
 
     private func reschedule() {
         guard !isLoadingSettings else { return }
+
+        // Prevent re-entry to avoid infinite recursion
+        guard !isRescheduling else { return }
+        isRescheduling = true
+        defer { isRescheduling = false }
+
         timer?.invalidate()
         timer = nil
 
@@ -367,16 +374,16 @@ final class BackupScheduler: ObservableObject {
 
         // Don't trigger if already running
         if viewModel.isRunning {
-            // Reschedule for later
-            reschedule()
+            // Schedule a retry in 5 minutes instead of immediately rescheduling
+            scheduleRetry(after: 300) // 5 minutes
             return
         }
 
         // Check power state
         if skipOnBattery && !PowerManager.isOnACPower() {
-            // Skip this backup, reschedule
+            // Skip this backup, retry in 15 minutes to check power state again
             NotificationManager.shared.sendBackupSkipped(reason: "Mac is on battery power")
-            reschedule()
+            scheduleRetry(after: 900) // 15 minutes
             return
         }
 
@@ -388,6 +395,17 @@ final class BackupScheduler: ObservableObject {
         } else {
             viewModel.start()
         }
+    }
+
+    private func scheduleRetry(after seconds: TimeInterval) {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.triggerScheduledBackup()
+            }
+        }
+        // Update next backup date to reflect the retry time
+        nextBackupDate = Date().addingTimeInterval(seconds)
     }
 
     private func handleBackupCompleted() {
